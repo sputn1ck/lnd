@@ -1,7 +1,6 @@
 package contractcourt
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -30,6 +29,14 @@ import (
 
 // ErrChainArbExiting signals that the chain arbitrator is shutting down.
 var ErrChainArbExiting = errors.New("ChainArbitrator exiting")
+
+// ErrAuxChannelOwnerUnavailable defers admission until an external lifecycle
+// owner can decide who watches a channel. It never permits bypassing the owner.
+var ErrAuxChannelOwnerUnavailable = errors.New(
+	"auxiliary channel owner unavailable",
+)
+
+const auxLifecycleRetryInterval = time.Second
 
 // ResolutionMsg is a message sent by resolvers to outside sub-systems once an
 // outgoing contract has been fully resolved. For multi-hop contracts, if we
@@ -290,6 +297,10 @@ type ChainArbitrator struct {
 	// that are still considered open.
 	activeWatchers map[wire.OutPoint]*chainWatcher
 
+	// deferredChannels indexes persisted channels awaiting an explicit
+	// ownership decision, without blocking unrelated channel startup.
+	deferredChannels map[wire.OutPoint]struct{}
+
 	// cfg is the config struct for the arbitrator that contains all
 	// methods and interface it needs to operate.
 	cfg ChainArbitratorConfig
@@ -317,12 +328,13 @@ func NewChainArbitrator(cfg ChainArbitratorConfig,
 	db *channeldb.DB) *ChainArbitrator {
 
 	c := &ChainArbitrator{
-		cfg:            cfg,
-		activeChannels: make(map[wire.OutPoint]*ChannelArbitrator),
-		activeWatchers: make(map[wire.OutPoint]*chainWatcher),
-		chanSource:     db,
-		quit:           make(chan struct{}),
-		resolvedChan:   make(chan wire.OutPoint),
+		cfg:              cfg,
+		activeChannels:   make(map[wire.OutPoint]*ChannelArbitrator),
+		activeWatchers:   make(map[wire.OutPoint]*chainWatcher),
+		deferredChannels: make(map[wire.OutPoint]struct{}),
+		chanSource:       db,
+		quit:             make(chan struct{}),
+		resolvedChan:     make(chan wire.OutPoint),
 	}
 
 	// Mount the block consumer.
@@ -781,6 +793,14 @@ func (c *ChainArbitrator) Start(beat chainio.Blockbeat) error {
 		c.beat.Height(), len(c.activeWatchers), len(c.activeChannels),
 		&c.cfg.Budget)
 
+	if c.cfg.AuxChannelLifecycle.IsSome() {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.retryDeferredChannels()
+		}()
+	}
+
 	// TODO(roasbeef): eventually move all breach watching here
 
 	return nil
@@ -825,14 +845,21 @@ func (c *ChainArbitrator) resolveContract(cp wire.OutPoint) {
 		ctx, cancel := lnutils.ContextFromQuit(c.quit)
 		defer cancel()
 
-		err := lifecycle.WaitForChannelFinalization(ctx, cp)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				log.Warnf("Unable to finalize auxiliary "+
-					"lifecycle for channel %v: %v", cp, err)
+		for {
+			err := lifecycle.WaitForChannelFinalization(ctx, cp)
+			if err == nil {
+				break
 			}
-
-			return
+			if ctx.Err() != nil {
+				return
+			}
+			log.Debugf("Retrying auxiliary finalization for "+
+				"channel %v: %v", cp, err)
+			select {
+			case <-c.cfg.Clock.TickAfter(auxLifecycleRetryInterval):
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 
@@ -1476,6 +1503,16 @@ func (c *ChainArbitrator) loadOpenChannels() error {
 	// ChannelArbitrator.
 	for _, channel := range openChannels {
 		watch, err := c.shouldWatchChannel(channel)
+		if errors.Is(err, ErrAuxChannelOwnerUnavailable) {
+			c.Lock()
+			c.deferredChannels[channel.FundingOutpoint] = struct{}{}
+			c.Unlock()
+			log.Debugf("Deferring channel %v until its auxiliary "+
+				"owner is available: %v",
+				channel.FundingOutpoint, err)
+
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -1530,6 +1567,72 @@ func (c *ChainArbitrator) loadOpenChannels() error {
 	}
 
 	return nil
+}
+
+// DeferredChannels returns a snapshot of channels awaiting an ownership
+// decision. A deferred channel has no native watcher or publication authority.
+func (c *ChainArbitrator) DeferredChannels() []wire.OutPoint {
+	c.Lock()
+	defer c.Unlock()
+
+	points := make([]wire.OutPoint, 0, len(c.deferredChannels))
+	for point := range c.deferredChannels {
+		points = append(points, point)
+	}
+
+	return points
+}
+
+// retryDeferredChannels rechecks durable channel state until the owner makes
+// an explicit decision. The database, not this scheduling index, survives a
+// restart. Closed channels remain deferred until native resolution completes.
+func (c *ChainArbitrator) retryDeferredChannels() {
+	for {
+		select {
+		case <-c.cfg.Clock.TickAfter(auxLifecycleRetryInterval):
+		case <-c.quit:
+			return
+		}
+
+		for _, point := range c.DeferredChannels() {
+			if !c.retryDeferredChannel(point) {
+				continue
+			}
+			c.Lock()
+			delete(c.deferredChannels, point)
+			c.Unlock()
+		}
+	}
+}
+
+// retryDeferredChannel admits one persisted channel only after its owner
+// returns, or retires its retry entry after external ownership or resolution.
+func (c *ChainArbitrator) retryDeferredChannel(point wire.OutPoint) bool {
+	db := c.chanSource.ChannelStateDB()
+	channel, err := db.FetchChannel(point)
+	if err != nil {
+		closed, err := db.FetchClosedChannel(&point)
+		return err == nil && !closed.IsPending
+	}
+
+	watch, err := c.shouldWatchChannel(channel)
+	if err != nil {
+		return false
+	}
+	if !watch {
+		return true
+	}
+	if err := c.WatchNewChannel(channel); err != nil {
+		return false
+	}
+	if err := c.republishClosingTxs(channel); err != nil {
+		log.Debugf("Retrying deferred channel %v close publication: %v",
+			point, err)
+
+		return false
+	}
+
+	return true
 }
 
 // shouldWatchChannel applies the optional open-channel admission policy. The
