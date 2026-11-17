@@ -648,7 +648,9 @@ func (c *ChainArbitrator) Start(beat chainio.Blockbeat) error {
 	}
 
 	// Set the current beat.
+	c.Lock()
 	c.beat = beat
+	c.Unlock()
 
 	// Start the goroutine which listens for signals to mark the channel as
 	// resolved.
@@ -664,6 +666,8 @@ func (c *ChainArbitrator) Start(beat chainio.Blockbeat) error {
 	// First, we'll fetch all the channels that are still open, in order to
 	// collect them within our set of active contracts.
 	if err := c.loadOpenChannels(); err != nil {
+		_ = c.Stop()
+
 		return err
 	}
 
@@ -671,6 +675,8 @@ func (c *ChainArbitrator) Start(beat chainio.Blockbeat) error {
 	// launch arbitrators to finishing resolving any channels that are in
 	// the pending close state.
 	if err := c.loadPendingCloseChannels(); err != nil {
+		_ = c.Stop()
+
 		return err
 	}
 
@@ -851,7 +857,9 @@ func (c *ChainArbitrator) dispatchBlocks() {
 		// terminated.
 		case beat := <-c.BlockbeatChan:
 			// Set the current blockbeat.
+			c.Lock()
 			c.beat = beat
+			c.Unlock()
 
 			// Send this blockbeat to all the active channels and
 			// wait for them to finish processing it.
@@ -1250,6 +1258,9 @@ func (c *ChainArbitrator) WatchNewChannel(
 	defer c.Unlock()
 
 	chanPoint := newChan.FundingOutpoint
+	if atomic.LoadInt32(&c.stopped) != 0 {
+		return ErrChainArbExiting
+	}
 
 	log.Infof("Creating new chainWatcher and ChannelArbitrator for "+
 		"ChannelPoint(%v)", chanPoint)
@@ -1287,26 +1298,51 @@ func (c *ChainArbitrator) WatchNewChannel(
 		return err
 	}
 
-	c.activeWatchers[chanPoint] = chainWatcher
-
 	// We'll also create a new channel arbitrator instance using this new
 	// channel, and our internal state.
 	channelArb, err := newActiveChannelArbitrator(
 		newChan, c, chainWatcher.SubscribeChannelEvents(),
 	)
 	if err != nil {
+		chainWatcher.fundingSpendNtfn.Cancel()
+		if chainWatcher.fundingConfirmedNtfn != nil {
+			chainWatcher.fundingConfirmedNtfn.Cancel()
+		}
+		_ = chainWatcher.Stop()
+
 		return err
 	}
 
 	// With the arbitrator created, we'll add it to our set of active
 	// arbitrators, then launch it.
-	c.activeChannels[chanPoint] = channelArb
-
 	if err := channelArb.Start(nil, c.beat); err != nil {
+		// No attendant was launched on a failed Start, so stopping
+		// these unpublished instances cannot call back into c.
+		_ = channelArb.Stop()
+		chainWatcher.fundingSpendNtfn.Cancel()
+		if chainWatcher.fundingConfirmedNtfn != nil {
+			chainWatcher.fundingConfirmedNtfn.Cancel()
+		}
+		_ = chainWatcher.Stop()
+
 		return err
 	}
 
-	return chainWatcher.Start()
+	if err := chainWatcher.Start(); err != nil {
+		// Stop outside the mutex: the attendant can acquire it while
+		// persisting its close state.
+		c.Unlock()
+		_ = channelArb.Stop()
+		_ = chainWatcher.Stop()
+		c.Lock()
+
+		return err
+	}
+
+	c.activeChannels[chanPoint] = channelArb
+	c.activeWatchers[chanPoint] = chainWatcher
+
+	return nil
 }
 
 // SubscribeChannelEvents returns a new active subscription for the set of
@@ -1611,6 +1647,7 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 // process.
 func (c *ChainArbitrator) RedispatchBlockbeat(chanPoints []wire.OutPoint) {
 	// Get the current blockbeat.
+	c.Lock()
 	beat := c.beat
 
 	// Prepare two sets of consumers.
@@ -1618,7 +1655,6 @@ func (c *ChainArbitrator) RedispatchBlockbeat(chanPoints []wire.OutPoint) {
 	watchers := make([]chainio.Consumer, 0, len(chanPoints))
 
 	// Read the active channels in a lock.
-	c.Lock()
 	for _, op := range chanPoints {
 		if channel, ok := c.activeChannels[op]; ok {
 			channels = append(channels, channel)
