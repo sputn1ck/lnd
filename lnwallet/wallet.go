@@ -907,15 +907,14 @@ func (l *LightningWallet) PsbtFundingFinalize(pid [32]byte, packet *psbt.Packet,
 }
 
 // CancelFundingIntent allows a caller to cancel a previously registered
-// funding intent. If no intent was found, then an error will be returned.
+// funding intent. An absent intent returns FundingIntentNotFoundError.
 func (l *LightningWallet) CancelFundingIntent(pid [32]byte) error {
 	l.intentMtx.Lock()
 	defer l.intentMtx.Unlock()
 
 	intent, ok := l.fundingIntents[pid]
 	if !ok {
-		return fmt.Errorf("no funding intent found for "+
-			"pendingChannelID(%x)", pid[:])
+		return FundingIntentNotFoundError(pid)
 	}
 
 	// Give the intent a chance to clean up after itself, removing coin
