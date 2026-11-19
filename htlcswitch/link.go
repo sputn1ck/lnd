@@ -434,6 +434,10 @@ type channelLink struct {
 	// UpdateAddHTLC.
 	isIncomingAddBlocked atomic.Bool
 
+	// externalCloseHold is independent of ordinary directional flushing.
+	// Its owner restores it before starting a replacement link.
+	externalCloseHold atomic.Bool
+
 	// flushHooks is a hookMap that is triggered when we reach a channel
 	// state with no live HTLCs.
 	flushHooks hookMap
@@ -789,11 +793,32 @@ func (l *channelLink) DisableAdds(linkDirection LinkDirection) bool {
 // IsFlushing returns true when UpdateAddHtlc's are disabled in the direction of
 // the argument.
 func (l *channelLink) IsFlushing(linkDirection LinkDirection) bool {
+	if l.externalCloseHold.Load() {
+		return true
+	}
 	if linkDirection == Outgoing {
 		return l.isOutgoingAddBlocked.Load()
 	}
 
 	return l.isIncomingAddBlocked.Load()
+}
+
+// SetExternalCloseHold blocks new adds while an external settlement drains
+// and preserves the clean commitment used for its payout. Only the external
+// owner may release this hold, after durably aborting an unsigned payout.
+// The store does not join an in-flight update. Before reading balances, wait
+// for OnFlushedOnce's callback on the message loop or for the returned loop
+// exit signal. A shutdown request alone does not establish that barrier.
+func (l *channelLink) SetExternalCloseHold(hold bool) <-chan struct{} {
+	l.externalCloseHold.Store(hold)
+
+	return l.htlcManagerDone
+}
+
+// externalCloseFrozen reports whether further commitment changes would move
+// the link past its clean external payout. Outstanding updates must drain.
+func (l *channelLink) externalCloseFrozen() bool {
+	return l.externalCloseHold.Load() && l.channel.IsChannelClean()
 }
 
 // OnFlushedOnce adds a hook that will be called the next time the channel
@@ -1881,6 +1906,21 @@ func (l *channelLink) handleUpstreamMsg(ctx context.Context,
 
 	var err error
 
+	// A clean external payout has no outstanding updates to acknowledge.
+	// Reestablishment and chain monitoring are independent of this gate.
+	kind := msg.MsgType()
+	if (kind.IsChannelUpdate() || kind == lnwire.MsgCommitSig ||
+		kind == lnwire.MsgRevokeAndAck) && l.externalCloseFrozen() {
+
+		l.failf(LinkFailureError{
+			code:          ErrInvalidUpdate,
+			FailureAction: LinkFailureDisconnect,
+			Warning:       true,
+		}, "commitment update while external close is quiesced")
+
+		return
+	}
+
 	switch msg := msg.(type) {
 	case *lnwire.UpdateAddHTLC:
 		err = l.processRemoteUpdateAddHTLC(msg)
@@ -2073,6 +2113,10 @@ func (l *channelLink) updateCommitTxOrFail(ctx context.Context) bool {
 // commitment to their commitment chain which includes all the latest updates
 // we've received+processed up to this point.
 func (l *channelLink) updateCommitTx(ctx context.Context) error {
+	if l.externalCloseFrozen() {
+		return nil
+	}
+
 	// Preemptively write all pending keystones to disk, just in case the
 	// HTLCs we have in memory are included in the subsequent attempt to
 	// sign a commitment state.
@@ -3979,6 +4023,10 @@ func (l *channelLink) handleQuiescenceReq(req StfuReq) error {
 // decide whether we should send an `update_fee` msg to update the commitment's
 // feerate.
 func (l *channelLink) handleUpdateFee(ctx context.Context) error {
+	if l.externalCloseHold.Load() {
+		return nil
+	}
+
 	// If we're not the initiator of the channel, we don't control the fees,
 	// so we can ignore this.
 	if !l.channel.IsInitiator() {
