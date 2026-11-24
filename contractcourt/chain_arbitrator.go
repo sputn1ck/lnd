@@ -793,11 +793,13 @@ func (c *ChainArbitrator) Start(beat chainio.Blockbeat) error {
 		c.beat.Height(), len(c.activeWatchers), len(c.activeChannels),
 		&c.cfg.Budget)
 
-	if c.cfg.AuxChannelLifecycle.IsSome() {
+	// Only loadOpenChannels populates the deferred set. A node with no
+	// outstanding ownership decision needs neither a worker nor a timer.
+	if points := c.DeferredChannels(); len(points) > 0 {
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			c.retryDeferredChannels()
+			c.retryDeferredChannels(points)
 		}()
 	}
 
@@ -1586,15 +1588,15 @@ func (c *ChainArbitrator) DeferredChannels() []wire.OutPoint {
 // retryDeferredChannels rechecks durable channel state until the owner makes
 // an explicit decision. The database, not this scheduling index, survives a
 // restart. Closed channels remain deferred until native resolution completes.
-func (c *ChainArbitrator) retryDeferredChannels() {
-	for {
+func (c *ChainArbitrator) retryDeferredChannels(points []wire.OutPoint) {
+	for len(points) > 0 {
 		select {
 		case <-c.cfg.Clock.TickAfter(auxLifecycleRetryInterval):
 		case <-c.quit:
 			return
 		}
 
-		for _, point := range c.DeferredChannels() {
+		for _, point := range points {
 			if !c.retryDeferredChannel(point) {
 				continue
 			}
@@ -1602,6 +1604,7 @@ func (c *ChainArbitrator) retryDeferredChannels() {
 			delete(c.deferredChannels, point)
 			c.Unlock()
 		}
+		points = c.DeferredChannels()
 	}
 }
 

@@ -10,10 +10,27 @@ import (
 
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chanstate"
+	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/stretchr/testify/require"
 )
+
+// TestDeferredRecoveryNeedsWork verifies an empty recovery set doesn't arm a
+// timer, even when an external owner is configured.
+func TestDeferredRecoveryNeedsWork(t *testing.T) {
+	t.Parallel()
+
+	arb, _ := newRecoveryTestArbitrator(t, 0)
+	ticks := make(chan time.Duration, 1)
+	arb.cfg.Clock = clock.NewTestClockWithTickSignal(time.Now(), ticks)
+	arb.cfg.AuxChannelLifecycle = fn.Some[AuxChannelLifecycle](
+		&mockAuxChannelLifecycle{},
+	)
+	require.NoError(t, arb.Start(newBeatFromHeight(0)))
+	require.NoError(t, arb.Stop())
+	require.Empty(t, ticks)
+}
 
 // TestChainArbitratorRetriesUnavailableOwner proves unavailable ownership
 // cannot block healthy startup, publish a close, or silently discard admission.
